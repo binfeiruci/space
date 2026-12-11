@@ -53,6 +53,11 @@ actor TerminalProcessInspector: TerminalProcessInspecting {
         }
     }
 
+    private struct ProcessGroup: Hashable {
+        let id: pid_t
+        let ttyDevice: UInt64
+    }
+
     private struct ProcessIdentitySnapshot {
         let processID: pid_t
         let parentProcessID: pid_t
@@ -65,14 +70,16 @@ actor TerminalProcessInspector: TerminalProcessInspecting {
     ) -> [UUID: TerminalProcessState] {
         guard !requests.isEmpty else { return [:] }
 
-        let identities = processIdentitySnapshots()
+        let identitiesByGroup = Dictionary(grouping: processIdentitySnapshots()) {
+            ProcessGroup(id: $0.processGroupID, ttyDevice: $0.ttyDevice ?? 0)
+        }
         var processNameByID: [pid_t: String] = [:]
         var statesBySessionID: [UUID: TerminalProcessState] = [:]
 
         for request in requests {
             guard let process = foregroundProcess(
                 for: request,
-                identities: identities,
+                identitiesByGroup: identitiesByGroup,
                 processNameByID: &processNameByID
             ) else { continue }
             statesBySessionID[request.sessionID] = TerminalProcessState(
@@ -85,7 +92,7 @@ actor TerminalProcessInspector: TerminalProcessInspecting {
 
     private func foregroundProcess(
         for request: Request,
-        identities: [ProcessIdentitySnapshot],
+        identitiesByGroup: [ProcessGroup: [ProcessIdentitySnapshot]],
         processNameByID: inout [pid_t: String]
     ) -> ProcessSnapshot? {
         guard let ttyDevice = ttyDevice(for: request.ttyName) else {
@@ -97,7 +104,9 @@ actor TerminalProcessInspector: TerminalProcessInspecting {
             processes: processSnapshots(
                 processGroupID: request.processGroupID,
                 ttyDevice: ttyDevice,
-                identities: identities,
+                identities: identitiesByGroup[
+                    ProcessGroup(id: request.processGroupID, ttyDevice: ttyDevice)
+                ] ?? [],
                 processNameByID: &processNameByID
             )
         )
@@ -207,33 +216,8 @@ actor TerminalProcessInspector: TerminalProcessInspecting {
     }
 
     private func processIdentitySnapshots() -> [ProcessIdentitySnapshot] {
-        var query = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
-        var byteCount = 0
-        guard sysctl(&query, u_int(query.count), nil, &byteCount, nil, 0) == 0,
-              byteCount >= MemoryLayout<kinfo_proc>.stride
-        else { return [] }
-
-        var entries = [kinfo_proc](
-            repeating: kinfo_proc(),
-            count: byteCount / MemoryLayout<kinfo_proc>.stride
-        )
-        let result = entries.withUnsafeMutableBytes { buffer in
-            sysctl(
-                &query,
-                u_int(query.count),
-                buffer.baseAddress,
-                &byteCount,
-                nil,
-                0
-            )
-        }
-        guard result == 0 else { return [] }
-
-        let entryCount = min(
-            entries.count,
-            byteCount / MemoryLayout<kinfo_proc>.stride
-        )
-        return entries.prefix(entryCount).compactMap {
+        let entries = processEntries()
+        return entries.compactMap {
             entry -> ProcessIdentitySnapshot? in
             let processID = entry.kp_proc.p_pid
             let ttyDevice = entry.kp_eproc.e_tdev
@@ -245,6 +229,31 @@ actor TerminalProcessInspector: TerminalProcessInspecting {
                 ttyDevice: ttyDevice >= 0 ? UInt64(ttyDevice) : nil
             )
         }
+    }
+
+    private func processEntries() -> [kinfo_proc] {
+        var query = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+        let stride = MemoryLayout<kinfo_proc>.stride
+        // Processes can start between the size query and the read.
+        for _ in 0 ..< 3 {
+            var byteCount = 0
+            guard sysctl(&query, u_int(query.count), nil, &byteCount, nil, 0) == 0,
+                  byteCount >= stride else { return [] }
+            let count = byteCount / stride
+            var entries = [kinfo_proc](
+                repeating: kinfo_proc(), count: count + max(count / 4, 16)
+            )
+            byteCount = entries.count * stride
+            let result = entries.withUnsafeMutableBytes { buffer in
+                sysctl(&query, u_int(query.count), buffer.baseAddress, &byteCount, nil, 0)
+            }
+            if result == 0 {
+                entries.removeLast(entries.count - min(entries.count, byteCount / stride))
+                return entries
+            }
+            guard errno == ENOMEM else { return [] }
+        }
+        return []
     }
 
     private func processName(for processID: pid_t) -> String? {

@@ -71,11 +71,11 @@ private enum TerminalCallbacks {
     }
 
     static func writeClipboard(
-        userdata _: UnsafeMutableRawPointer?,
+        userdata: UnsafeMutableRawPointer?,
         clipboard _: ghostty_clipboard_e,
         contents: UnsafePointer<ghostty_clipboard_content_s>?,
         contentsLen: Int,
-        confirm _: Bool
+        confirm: Bool
     ) {
         guard contentsLen > 0, let contents else { return }
 
@@ -92,9 +92,27 @@ private enum TerminalCallbacks {
         }
         guard let string else { return }
 
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(string, forType: .string)
+        let write = {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(string, forType: .string)
+        }
+        guard confirm else {
+            write()
+            return
+        }
+        guard let userdata else { return }
+        let bridge = Unmanaged<TerminalCallbackBridge>
+            .fromOpaque(userdata).takeUnretainedValue()
+        terminalRunOnMain { [weak bridge] in
+            bridge?.confirmClipboardAccess(
+                title: "Allow Clipboard Write?",
+                message: "A program in this terminal wants to replace the clipboard contents.",
+                action: "Allow"
+            ) { approved in
+                if approved { write() }
+            }
+        }
     }
 
     static func readClipboard(
@@ -146,7 +164,7 @@ private enum TerminalCallbacks {
         return GHOSTTY_CLIPBOARD_READ_STARTED
     }
 
-    static func confirmReadClipboard(
+    @MainActor static func confirmReadClipboard(
         userdata: UnsafeMutableRawPointer?,
         confirmation: UnsafePointer<ghostty_clipboard_confirm_s>?,
         opaquePtr: UnsafeMutableRawPointer?,
@@ -163,18 +181,28 @@ private enum TerminalCallbacks {
             ghostty_surface_deny_clipboard_request(surface, opaquePtr)
             return
         }
-        let value = confirmation.pointee
-        var completion = ghostty_clipboard_complete_s(
-            contents: value.contents,
-            contents_len: value.contents_len,
-            available: value.available,
-            available_len: value.available_len,
-            confirmed: true,
-            remember: false
-        )
-        TerminalDebugLog.log(.input, "clipboard paste confirm request=\(request.rawValue)")
-        ghostty_surface_complete_clipboard_request(surface, &completion, opaquePtr)
-        TerminalDebugLog.log(.input, "clipboard paste confirmed")
+        let contents = TerminalClipboardContents(confirmation.pointee)
+        let generation = bridge.surfaceGeneration
+        let isPaste = request == GHOSTTY_CLIPBOARD_REQUEST_PASTE
+        terminalRunOnMain { [weak bridge] in
+            guard let bridge, bridge.rawSurface == surface,
+                  bridge.surfaceGeneration == generation else { return }
+            bridge.confirmClipboardAccess(
+                title: isPaste ? "Paste Potentially Unsafe Text?" : "Allow Clipboard Access?",
+                message: isPaste
+                    ? "This text may execute commands in the terminal. Paste only if you trust its contents."
+                    : "A program in this terminal wants to access the clipboard contents.",
+                action: isPaste ? "Paste" : "Allow"
+            ) { approved in
+                if approved {
+                    contents.withCompletion {
+                        ghostty_surface_complete_clipboard_request(surface, &$0, opaquePtr)
+                    }
+                } else {
+                    ghostty_surface_deny_clipboard_request(surface, opaquePtr)
+                }
+            }
+        }
     }
 
     private static func completeTextClipboardRequest(
@@ -277,10 +305,18 @@ func terminalControllerConfirmReadClipboardCallback(
     opaquePtr: UnsafeMutableRawPointer?,
     request: ghostty_clipboard_request_e
 ) {
-    TerminalCallbacks.confirmReadClipboard(
-        userdata: userdata,
-        confirmation: confirmation,
-        opaquePtr: opaquePtr,
-        request: request
-    )
+    // Ghostty calls this on its main-thread input/tick stack. These C pointers
+    // are borrowed only until this callback returns; confirmReadClipboard copies
+    // the payload before presenting UI and keeps the request until completion.
+    nonisolated(unsafe) let userdata = userdata
+    nonisolated(unsafe) let confirmation = confirmation
+    nonisolated(unsafe) let opaquePtr = opaquePtr
+    MainActor.assumeIsolated {
+        TerminalCallbacks.confirmReadClipboard(
+            userdata: userdata,
+            confirmation: confirmation,
+            opaquePtr: opaquePtr,
+            request: request
+        )
+    }
 }

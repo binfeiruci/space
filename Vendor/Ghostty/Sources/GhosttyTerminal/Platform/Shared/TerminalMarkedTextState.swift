@@ -69,7 +69,8 @@ struct TerminalMarkedTextState {
 
         let nsText = text as NSString
         guard range.location >= 0, range.length >= 0 else { return nil }
-        guard range.location + range.length <= nsText.length else { return nil }
+        guard range.location <= nsText.length,
+              range.length <= nsText.length - range.location else { return nil }
         return nsText.substring(with: range)
     }
 
@@ -79,7 +80,7 @@ struct TerminalMarkedTextState {
     ) -> NSRange {
         let length = text?.utf16.count ?? 0
         let location = min(max(range.location, 0), length)
-        let end = min(max(range.location + range.length, location), length)
-        return NSRange(location: location, length: end - location)
+        let selectedLength = min(max(range.length, 0), length - location)
+        return NSRange(location: location, length: selectedLength)
     }
 }

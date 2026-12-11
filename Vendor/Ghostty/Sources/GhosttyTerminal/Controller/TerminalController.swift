@@ -60,8 +60,8 @@ public final class TerminalController {
     // MARK: - Config Resolution State
 
     /// The base config before theme/colorScheme are applied.
-    private let baseConfigSource: ConfigSource
-    private var baseConfigTemplate: String = ""
+    var baseConfigSource: ConfigSource
+    var baseConfigTemplate: String = ""
 
     /// Per-session configuration overrides (e.g. font size changes).
     public private(set) var terminalConfiguration: TerminalConfiguration
@@ -271,11 +271,15 @@ public final class TerminalController {
         )
     }
 
-    private func resolveEffectiveConfig(
+    func resolveEffectiveConfig(
+        baseSource: ConfigSource? = nil,
+        baseTemplate: String? = nil,
         theme: TerminalTheme? = nil,
         terminalConfiguration: TerminalConfiguration? = nil,
         colorScheme: TerminalColorScheme? = nil
     ) -> (source: ConfigSource, contents: String) {
+        let baseConfigSource = baseSource ?? self.baseConfigSource
+        let baseConfigTemplate = baseTemplate ?? self.baseConfigTemplate
         let nextTheme = theme ?? self.theme
         let nextTerminalConfiguration = terminalConfiguration ?? self.terminalConfiguration
         let nextColorScheme = colorScheme ?? effectiveColorScheme

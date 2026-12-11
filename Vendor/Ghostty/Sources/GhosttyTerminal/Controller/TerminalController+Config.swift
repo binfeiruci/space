@@ -20,12 +20,29 @@ extension TerminalController {
 
     @discardableResult
     public func updateConfigSource(_ source: ConfigSource) -> Bool {
-        guard source != configSource else { return true }
+        guard source != baseConfigSource else { return true }
 
         switch Self.prepareConfig(source: source) {
-        case let .success(value):
-            applyPreparedConfigToRuntime(value, source: source)
-            return true
+        case let .success(base):
+            let resolved = resolveEffectiveConfig(
+                baseSource: source, baseTemplate: base.renderedContents
+            )
+            if resolved.source == source {
+                baseConfigSource = source
+                baseConfigTemplate = base.renderedContents
+                applyPreparedConfigToRuntime(base, source: source)
+                return true
+            }
+            defer {
+                ghostty_config_free(base.rawValue)
+                if let url = base.managedConfigURL {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+            return applyResolvedConfig(resolved, willChange: nil) {
+                baseConfigSource = source
+                baseConfigTemplate = base.renderedContents
+            }
 
         case let .failure(issue):
             lastConfigurationIssue = issue.description

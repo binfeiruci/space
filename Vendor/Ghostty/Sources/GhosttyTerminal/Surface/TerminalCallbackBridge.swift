@@ -5,6 +5,7 @@
 //  Created by Lakr233 on 2026/3/16.
 //
 
+import AppKit
 import Foundation
 import GhosttyKit
 
@@ -25,6 +26,47 @@ final class TerminalCallbackBridge {
     var onCellSizeChange: ((UInt32, UInt32) -> Void)?
     var onRenderRequest: (() -> Void)?
     var onScrollbarChange: ((TerminalScrollbarMetrics) -> Void)?
+
+    weak var clipboardWindow: NSWindow?
+    private var clipboardConfirmations: [UUID: (Bool) -> Void] = [:]
+
+    func confirmClipboardAccess(
+        title: String, message: String, action: String,
+        completion: @escaping (Bool) -> Void
+    ) {
+        let id = UUID()
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: action)
+        clipboardConfirmations[id] = { approved in
+            if let parent = alert.window.sheetParent {
+                parent.endSheet(alert.window)
+            }
+            completion(approved)
+        }
+        // Show the sheet after returning from the Ghostty callback.
+        terminalEnqueueOnMain { [weak self] in
+            guard let self, clipboardConfirmations[id] != nil else { return }
+            guard let window = clipboardWindow, window.attachedSheet == nil else {
+                clipboardConfirmations.removeValue(forKey: id)?(false)
+                return
+            }
+            alert.beginSheetModal(for: window) { [weak self] response in
+                self?.clipboardConfirmations.removeValue(forKey: id)?(
+                    response == .alertSecondButtonReturn
+                )
+            }
+        }
+    }
+
+    func cancelClipboardConfirmations() {
+        let pending = clipboardConfirmations
+        clipboardConfirmations.removeAll()
+        for completion in pending.values { completion(false) }
+    }
 
     init(delegate: (any TerminalSurfaceViewDelegate)? = nil) {
         self.delegate = delegate

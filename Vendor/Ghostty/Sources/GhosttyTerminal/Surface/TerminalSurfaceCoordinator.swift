@@ -71,6 +71,8 @@ final class TerminalSurfaceCoordinator {
     private var pendingImmediateTick = true
     private var lastTickTimestamp: TimeInterval = 0
     private var tickScheduled = false
+    private var metricsNotificationScheduled = false
+    private var focusNotificationScheduled = false
 
     init() {
         bridge.onCellSizeChange = { [weak self] width, height in
@@ -222,15 +224,25 @@ final class TerminalSurfaceCoordinator {
 
         lastMetrics = metrics
         TerminalDebugLog.log(.metrics, "sync updated \(metrics.debugSummary)")
-        if let delegate = delegate as? any TerminalSurfaceGridResizeDelegate {
-            delegate.terminalDidResize(surfaceSize)
-        } else if let delegate = delegate as? any TerminalSurfaceResizeDelegate {
-            delegate.terminalDidResize(
-                columns: Int(surfaceSize.columns),
-                rows: Int(surfaceSize.rows)
-            )
-        }
+        scheduleMetricsNotification()
         onMetricsUpdate?()
+    }
+
+    private func scheduleMetricsNotification() {
+        guard !metricsNotificationScheduled else { return }
+        metricsNotificationScheduled = true
+        // Layout may run inside a SwiftUI update. Publish only the final size
+        // after that update has returned.
+        terminalEnqueueOnMain { [weak self] in
+            guard let self else { return }
+            metricsNotificationScheduled = false
+            guard let size = lastMetrics?.surfaceSize else { return }
+            if let delegate = delegate as? any TerminalSurfaceGridResizeDelegate {
+                delegate.terminalDidResize(size)
+            } else if let delegate = delegate as? any TerminalSurfaceResizeDelegate {
+                delegate.terminalDidResize(columns: Int(size.columns), rows: Int(size.rows))
+            }
+        }
     }
 
     func fitToSize() {
@@ -300,12 +312,19 @@ final class TerminalSurfaceCoordinator {
     // MARK: - Focus
 
     func setFocus(_ focused: Bool) {
+        guard isSurfaceFocused != focused else { return }
         isSurfaceFocused = focused
         requestImmediateTick()
         TerminalDebugLog.log(.lifecycle, "focus=\(focused)")
         surface?.setFocus(focused)
-        (delegate as? any TerminalSurfaceFocusDelegate)?
-            .terminalDidChangeFocus(focused)
+        guard !focusNotificationScheduled else { return }
+        focusNotificationScheduled = true
+        terminalEnqueueOnMain { [weak self] in
+            guard let self else { return }
+            focusNotificationScheduled = false
+            (delegate as? any TerminalSurfaceFocusDelegate)?
+                .terminalDidChangeFocus(isSurfaceFocused)
+        }
     }
 
     // MARK: - Cleanup
@@ -331,6 +350,7 @@ final class TerminalSurfaceCoordinator {
         tickScheduled = false
         controller?.onWakeup = nil
         controller?.shouldProcessWakeup = nil
+        bridge.cancelClipboardConfirmations()
         bridge.rawSurface = nil
         let hadSurface = surface != nil
         surface?.setFocus(false)

@@ -132,7 +132,14 @@ final class AppModel {
     func startTerminalRuntimeMonitoring() {
         guard terminalRuntimeMonitorTask == nil else { return }
         terminalRuntimeMonitorTask = Task { [weak self] in
-            await self?.monitorTerminalRuntime()
+            while !Task.isCancelled {
+                guard let interval = await self?.pollTerminalRuntime() else { return }
+                do {
+                    try await Task.sleep(for: interval)
+                } catch {
+                    return
+                }
+            }
         }
     }
 
@@ -329,6 +336,13 @@ final class AppModel {
     }
 
     func requestCloseTerminal(_ id: UUID) {
+        Task { [weak self] in
+            await self?.refreshTerminalProcessStates()
+            self?.confirmCloseTerminal(id)
+        }
+    }
+
+    private func confirmCloseTerminal(_ id: UUID) {
         guard let session = terminalSession(id: id) else { return }
         guard let runningProcessName = session.runningForegroundProcessName else {
             closeTerminal(id)
@@ -344,6 +358,13 @@ final class AppModel {
     }
 
     func requestCloseTab(_ id: UUID) {
+        Task { [weak self] in
+            await self?.refreshTerminalProcessStates()
+            self?.confirmCloseTab(id)
+        }
+    }
+
+    private func confirmCloseTab(_ id: UUID) {
         guard let tab = terminalTab(id: id) else { return }
         let runningPrograms = tab.terminalIDs.compactMap { terminalID in
             terminalSession(id: terminalID)?.runningForegroundProcessName
@@ -469,27 +490,17 @@ final class AppModel {
         workspaceIndex.tabIndex(containing: terminalID)
     }
 
-    private func monitorTerminalRuntime() async {
-        while !Task.isCancelled {
-            let applicationIsActive = NSApp.isActive
-            let displayedTerminalIDs = Set(
-                activeTerminalTab?.terminalIDs ?? []
-            )
-            for session in terminalSessions
-            where !displayedTerminalIDs.contains(session.id) {
-                session.terminal.controller.tick()
-            }
-            await refreshTerminalProcessStates()
-            guard !Task.isCancelled else { return }
-            do {
-                try await Task.sleep(for: TerminalRuntimeMonitoringPolicy.interval(
-                    applicationIsActive: applicationIsActive,
-                    sidebarIsVisible: isSidebarVisible
-                ))
-            } catch {
-                return
-            }
+    private func pollTerminalRuntime() async -> Duration {
+        let displayedTerminalIDs = Set(activeTerminalTab?.terminalIDs ?? [])
+        for session in terminalSessions
+        where !displayedTerminalIDs.contains(session.id) {
+            session.terminal.controller.tick()
         }
+        await refreshTerminalProcessStates()
+        return TerminalRuntimeMonitoringPolicy.interval(
+            applicationIsActive: NSApp.isActive,
+            sidebarIsVisible: isSidebarVisible
+        )
     }
 
     private func markActiveTabRead() {

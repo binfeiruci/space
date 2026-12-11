@@ -945,6 +945,180 @@ struct SpaceTests {
     }
 
     @Test @MainActor
+    func runtimeMonitoringDoesNotRetainTheModelBetweenPolls() async throws {
+        let inspector = StubProcessInspector()
+        var model: AppModel? = AppModel(
+            defaults: isolatedDefaults(), processInspector: inspector
+        )
+        weak var weakModel = model
+        model?.startTerminalRuntimeMonitoring()
+        for _ in 0 ..< 20 {
+            if await inspector.requestsReceived() > 0 { break }
+            await nextMainRunLoop()
+        }
+        #expect(await inspector.requestsReceived() > 0)
+        await nextMainRunLoop()
+        model = nil
+        await nextMainRunLoop()
+        #expect(weakModel == nil)
+        weakModel?.dispose()
+        weakModel = nil
+    }
+
+    @Test @MainActor
+    func updatedConfigRemainsTheBaseAcrossAppearanceAndOverrideChanges() {
+        let controller = TerminalController(
+            configSource: .generated("font-size = 12\n"), theme: .init()
+        )
+        #expect(controller.updateConfigSource(.generated("font-size = 19\n")))
+        controller.setColorScheme(.dark)
+        #expect(controller.renderedConfig == "font-size = 19\n")
+        #expect(controller.setTerminalConfiguration(.init().fontSize(21)))
+        #expect(controller.renderedConfig == "font-size = 19\nfont-size = 21\n")
+        #expect(controller.setTerminalConfiguration(.init()))
+        #expect(controller.renderedConfig == "font-size = 19\n")
+    }
+
+    @Test @MainActor
+    func updatingConfigPreservesOverridesAndRejectsInvalidChanges() {
+        let controller = TerminalController(
+            configSource: .generated("font-size = 12\n"),
+            theme: .init(), terminalConfiguration: .init().fontSize(21)
+        )
+        #expect(controller.updateConfigSource(.generated("font-size = 19\n")))
+        #expect(controller.renderedConfig == "font-size = 19\nfont-size = 21\n")
+        #expect(!controller.updateConfigSource(.generated("invalid-space-config-key = true\n")))
+        #expect(controller.renderedConfig == "font-size = 19\nfont-size = 21\n")
+        controller.setColorScheme(.dark)
+        #expect(controller.setTerminalConfiguration(.init()))
+        #expect(controller.renderedConfig == "font-size = 19\n")
+    }
+
+    @Test
+    func configNumbersUseUngroupedDecimalSyntax() {
+        let configuration = TerminalConfiguration()
+            .fontSize(1234.5).cursorOpacity(0.125)
+            .minimumContrast(1.25).backgroundOpacity(0.75)
+        #expect(configuration.rendered == """
+            font-size = 1234.5
+            cursor-opacity = 0.125
+            minimum-contrast = 1.25
+            background-opacity = 0.75
+            """)
+    }
+
+    @Test
+    func markedTextAcceptsUnknownAndOversizedInputMethodRanges() {
+        var state = TerminalMarkedTextState()
+        state.setMarkedText("中文", selectedRange: NSRange(location: NSNotFound, length: 1))
+        #expect(state.currentSelectedRange == NSRange(location: 2, length: 0))
+        state.setMarkedText("中文", selectedRange: NSRange(location: 1, length: Int.max))
+        #expect(state.currentSelectedRange == NSRange(location: 1, length: 1))
+        #expect(state.text(in: NSRange(location: NSNotFound, length: 1)) == nil)
+        #expect(state.text(in: NSRange(location: 1, length: Int.max)) == nil)
+    }
+
+    @Test @MainActor
+    func closingTerminalRefreshesNewlyStartedProcesses() async throws {
+        let inspector = StubProcessInspector()
+        let model = AppModel(defaults: isolatedDefaults(), processInspector: inspector)
+        let session = try #require(model.activeTerminalSession)
+        await inspector.setStates([session.id: .init(name: "ssh", workingDirectory: nil)])
+        model.requestCloseTerminal(session.id)
+        for _ in 0 ..< 20 {
+            if model.alertRequest != nil { break }
+            await nextMainRunLoop()
+        }
+        #expect(model.terminalSession(id: session.id) != nil)
+        #expect(model.alertRequest?.message.contains("ssh") == true)
+        model.dismissAlert()
+        #expect(model.terminalSession(id: session.id) != nil)
+    }
+
+    @Test @MainActor
+    func closingTabRefreshesProcessesInEverySplit() async throws {
+        let inspector = StubProcessInspector()
+        let model = AppModel(defaults: isolatedDefaults(), processInspector: inspector)
+        model.splitActiveTerminal(direction: .right)
+        let tab = try #require(model.activeTerminalTab)
+        let sessionID = try #require(tab.terminalIDs.last)
+        await inspector.setStates([sessionID: .init(name: "vim", workingDirectory: nil)])
+        model.requestCloseTab(tab.id)
+        for _ in 0 ..< 20 {
+            if model.alertRequest != nil { break }
+            await nextMainRunLoop()
+        }
+        #expect(model.terminalTabs.count == 1)
+        let alert = try #require(model.alertRequest)
+        #expect(alert.message.contains("vim"))
+        model.confirmAlert(alert)
+        #expect(model.terminalSessions.isEmpty)
+    }
+
+    @Test
+    func clipboardConfirmationOwnsBinaryDataAfterTheCallbackReturns() throws {
+        let bytes: [CChar] = [65, 0, 66]
+        let snapshot = "text/plain".withCString { mime in
+            bytes.withUnsafeBufferPointer { bytes in
+                var content = ghostty_clipboard_content_s(
+                    mime: mime, data: bytes.baseAddress, len: bytes.count
+                )
+                return withUnsafePointer(to: &content) { content in
+                    var available: UnsafePointer<CChar>? = mime
+                    return withUnsafePointer(to: &available) { available in
+                        TerminalClipboardContents(ghostty_clipboard_confirm_s(
+                            contents: content, contents_len: 1,
+                            available: available, available_len: 1,
+                            name: nil, can_remember: false
+                        ))
+                    }
+                }
+            }
+        }
+        #expect(snapshot.contents.first?.data == Data([65, 0, 66]))
+        snapshot.withCompletion { completion in
+            #expect(completion.confirmed)
+            #expect(!completion.remember)
+            #expect(completion.contents_len == 1)
+            #expect(completion.available_len == 1)
+            let content = completion.contents![0]
+            #expect(String(cString: content.mime) == "text/plain")
+            #expect(Data(bytes: content.data, count: content.len) == Data([65, 0, 66]))
+            #expect(String(cString: completion.available![0]!) == "text/plain")
+        }
+    }
+
+    @Test @MainActor
+    func tearingDownSurfaceDeniesPendingClipboardConfirmationOnlyOnce() async {
+        let coordinator = TerminalSurfaceCoordinator()
+        var decisions: [Bool] = []
+        coordinator.bridge.confirmClipboardAccess(
+            title: "Clipboard", message: "Read?", action: "Allow"
+        ) { decisions.append($0) }
+        #expect(decisions.isEmpty)
+        coordinator.freeSurface()
+        #expect(decisions == [false])
+        await nextMainRunLoop()
+        #expect(decisions == [false])
+    }
+
+    @Test @MainActor
+    func focusStatePublishesAfterLayoutAndCoalescesTransientChanges() async {
+        let coordinator = TerminalSurfaceCoordinator()
+        let state = TerminalViewState(configSource: .none, theme: .init())
+        coordinator.delegate = state
+        coordinator.setFocus(true)
+        #expect(!state.isFocused)
+        coordinator.setFocus(false)
+        coordinator.setFocus(true)
+        await nextMainRunLoop()
+        #expect(state.isFocused)
+        coordinator.setFocus(false)
+        await nextMainRunLoop()
+        #expect(!state.isFocused)
+    }
+
+    @Test @MainActor
     func settingsStillPersistIndependentlyOfSessions() {
         let defaults = isolatedDefaults()
         let model = AppModel(defaults: defaults)

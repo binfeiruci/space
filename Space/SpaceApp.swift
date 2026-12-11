@@ -64,6 +64,7 @@ private struct SpaceWindowRoot: View {
                 .onAppear {
                     model.startTerminalRuntimeMonitoring()
                     appDelegate.installApplicationHandlers(for: registry)
+                    let openWindow = openWindow
                     registry.openWindowHandler = { id in
                         openWindow(id: "terminal", value: id)
                     }

@@ -52,6 +52,7 @@
         override open func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             removeWindowObservers()
+            core.bridge.clipboardWindow = window
             if window != nil {
                 // SwiftUI/AppKit can temporarily detach and reattach the terminal view while
                 // diffing the view hierarchy. Rebuilding on every reattach discards Ghostty's
@@ -221,7 +222,16 @@
                let viewState = delegate as? TerminalViewState,
                viewState.controller === controller
             {
-                viewState.adopt(terminalColorScheme: scheme)
+                // AppKit can deliver appearance changes while SwiftUI is
+                // updating this view. Defer the observable configuration change.
+                terminalEnqueueOnMain { [weak self, weak viewState] in
+                    guard let self, let viewState,
+                          self.controller === viewState.controller else { return }
+                    let currentScheme: TerminalColorScheme =
+                        effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                            ? .dark : .light
+                    viewState.adopt(terminalColorScheme: currentScheme)
+                }
             } else {
                 controller?.setColorScheme(scheme)
             }

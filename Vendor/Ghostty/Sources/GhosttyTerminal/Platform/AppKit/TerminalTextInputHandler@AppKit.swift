@@ -107,8 +107,8 @@
 
             let length = markedTextState.documentLength
             let location = min(max(range.location, 0), length)
-            let end = min(max(range.location + range.length, location), length)
-            let clampedRange = NSRange(location: location, length: end - location)
+            let selectedLength = min(max(range.length, 0), length - location)
+            let clampedRange = NSRange(location: location, length: selectedLength)
             actualRange?.pointee = clampedRange
 
             guard let text = markedTextState.text(in: clampedRange) else {

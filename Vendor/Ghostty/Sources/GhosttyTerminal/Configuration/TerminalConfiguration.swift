@@ -53,7 +53,7 @@ public enum TerminalConfigCommand: Sendable, Hashable {
             "font-family = \(value)"
 
         case let .fontSize(value):
-            "font-size = \(value.formatted(.number.precision(.fractionLength(0 ... 2))))"
+            "font-size = \(Self.renderNumber(Double(value), fractionDigits: 2))"
 
         case let .fontThicken(enabled):
             "font-thicken = \(enabled)"
@@ -74,7 +74,7 @@ public enum TerminalConfigCommand: Sendable, Hashable {
             "cursor-text = \(value)"
 
         case let .cursorOpacity(value):
-            "cursor-opacity = \(value.formatted(.number.precision(.fractionLength(0 ... 3))))"
+            "cursor-opacity = \(Self.renderNumber(Double(value), fractionDigits: 3))"
 
         case let .background(value):
             "background = \(value)"
@@ -95,10 +95,10 @@ public enum TerminalConfigCommand: Sendable, Hashable {
             "palette = \(index)=\(color)"
 
         case let .minimumContrast(value):
-            "minimum-contrast = \(value.formatted(.number.precision(.fractionLength(0 ... 2))))"
+            "minimum-contrast = \(Self.renderNumber(Double(value), fractionDigits: 2))"
 
         case let .backgroundOpacity(value):
-            "background-opacity = \(value.formatted(.number.precision(.fractionLength(0 ... 3))))"
+            "background-opacity = \(Self.renderNumber(Double(value), fractionDigits: 3))"
 
         case let .backgroundBlur(value):
             "background-blur = \(value)"
@@ -112,6 +112,14 @@ public enum TerminalConfigCommand: Sendable, Hashable {
         case let .custom(key, value):
             "\(key) = \(value)"
         }
+    }
+
+    private static func renderNumber(_ value: Double, fractionDigits: Int) -> String {
+        value.formatted(
+            .number.locale(Locale(identifier: "en_US_POSIX"))
+                .grouping(.never)
+                .precision(.fractionLength(0 ... fractionDigits))
+        )
     }
 }
 

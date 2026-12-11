@@ -412,6 +412,46 @@ final class SpaceUITests: XCTestCase {
     }
 
     @MainActor
+    func testClipboardReadRequiresConfirmationAndSupportsBothDecisions() throws {
+        let pasteboard = NSPasteboard.general
+        let savedItems = (pasteboard.pasteboardItems ?? []).map { item in
+            item.types.compactMap { type in
+                item.data(forType: type).map { (type, $0) }
+            }
+        }
+        pasteboard.clearContents()
+        pasteboard.setString("space-clipboard-regression", forType: .string)
+        let changeCount = pasteboard.changeCount
+        defer {
+            if pasteboard.changeCount == changeCount {
+                pasteboard.clearContents()
+                let items = savedItems.map { values in
+                    let item = NSPasteboardItem()
+                    for (type, data) in values { item.setData(data, forType: type) }
+                    return item
+                }
+                pasteboard.writeObjects(items)
+            }
+        }
+        let app = launchIsolatedApp()
+        XCTAssertTrue(terminalTabRows(in: app).firstMatch.waitForExistence(timeout: 3))
+        app.typeText("printf '\\033]52;c;?\\a'\n")
+        let prompt = app.staticTexts["Allow Clipboard Access?"]
+        XCTAssertTrue(prompt.waitForExistence(timeout: 5))
+        app.buttons["Cancel"].click()
+        XCTAssertFalse(prompt.exists)
+        app.typeText("printf '\\033]52;c;?\\a'\n")
+        XCTAssertTrue(prompt.waitForExistence(timeout: 5))
+        app.buttons["Allow"].click()
+        XCTAssertFalse(prompt.exists)
+        // Clear the OSC response that this deliberately simple shell probe
+        // leaves in the input line.
+        app.typeKey("u", modifierFlags: .control)
+        app.typeText("cd /tmp\n")
+        XCTAssertTrue(waitForLabel("tmp", on: terminalTabRows(in: app).firstMatch))
+    }
+
+    @MainActor
     private func launchIsolatedApp() -> XCUIApplication {
         let app = XCUIApplication()
         if app.state != .notRunning { app.terminate() }
