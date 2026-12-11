@@ -253,6 +253,163 @@ struct SpaceTests {
         ) == nil)
     }
 
+    @Test
+    func foregroundProcessIgnoresXtermServerPTYs() {
+        typealias Snapshot = TerminalProcessInspector.ProcessSnapshot
+        let serverProcesses = [
+            Snapshot(processID: 10, parentProcessID: 1,
+                     processGroupID: 10, ttyDevice: 1, name: "zsh"),
+            Snapshot(processID: 20, parentProcessID: 10,
+                     processGroupID: 20, ttyDevice: 1, name: "npm"),
+            Snapshot(processID: 21, parentProcessID: 20,
+                     processGroupID: 20, ttyDevice: 1, name: "node"),
+        ]
+        let browserProcesses = [
+            Snapshot(processID: 30, parentProcessID: 21,
+                     processGroupID: 30, ttyDevice: 2, name: "zsh"),
+            Snapshot(processID: 40, parentProcessID: 30,
+                     processGroupID: 40, ttyDevice: 2, name: "vim"),
+            Snapshot(processID: 50, parentProcessID: 21,
+                     processGroupID: 50, ttyDevice: 3, name: "bash"),
+        ]
+
+        // Opening browser terminals, running commands, or closing them must
+        // leave the hosting terminal's selected process unchanged.
+        for children in [[], [browserProcesses[0]], browserProcesses] {
+            let selected = TerminalProcessInspector.resolveForegroundProcess(
+                processGroupID: 20, ttyDevice: 1,
+                processes: serverProcesses + children
+            )
+            #expect(selected?.processID == 20)
+            #expect(selected?.name == "npm")
+        }
+    }
+
+    @Test
+    func foregroundProcessRequiresMatchingTTYAndProcessGroup() {
+        typealias Snapshot = TerminalProcessInspector.ProcessSnapshot
+        let processes = [
+            Snapshot(processID: 20, parentProcessID: 1,
+                     processGroupID: 20, ttyDevice: 2, name: "node"),
+            Snapshot(processID: 21, parentProcessID: 20,
+                     processGroupID: 20, ttyDevice: nil, name: "zsh"),
+            Snapshot(processID: 30, parentProcessID: 1,
+                     processGroupID: 30, ttyDevice: 1, name: "sleep"),
+        ]
+
+        for groupID: Int32 in [0, -1, 20] {
+            #expect(TerminalProcessInspector.resolveForegroundProcess(
+                processGroupID: groupID, ttyDevice: 1, processes: processes
+            ) == nil)
+        }
+    }
+
+    @Test
+    func foregroundProcessResolvesShellInsideLoginGroup() {
+        typealias Snapshot = TerminalProcessInspector.ProcessSnapshot
+        let selected = TerminalProcessInspector.resolveForegroundProcess(
+            processGroupID: 10, ttyDevice: 1, processes: [
+                Snapshot(processID: 10, parentProcessID: 1,
+                         processGroupID: 10, ttyDevice: 1, name: "login"),
+                Snapshot(processID: 11, parentProcessID: 10,
+                         processGroupID: 10, ttyDevice: 1, name: "zsh"),
+                Snapshot(processID: 12, parentProcessID: 11,
+                         processGroupID: 10, ttyDevice: 1, name: ""),
+            ]
+        )
+        #expect(selected?.processID == 11)
+    }
+
+    @Test
+    func foregroundProcessResolvesRemainingPipelineProcess() {
+        typealias Snapshot = TerminalProcessInspector.ProcessSnapshot
+        let selected = TerminalProcessInspector.resolveForegroundProcess(
+            processGroupID: 20, ttyDevice: 1, processes: [
+                Snapshot(processID: 21, parentProcessID: 20,
+                         processGroupID: 20, ttyDevice: 1, name: "cat"),
+            ]
+        )
+        #expect(selected?.processID == 21)
+    }
+
+    @Test @MainActor
+    func sshRetainsForegroundIdentityAndRemoteTitle() throws {
+        typealias Snapshot = TerminalProcessInspector.ProcessSnapshot
+        let selected = try #require(
+            TerminalProcessInspector.resolveForegroundProcess(
+                processGroupID: 20, ttyDevice: 1, processes: [
+                    Snapshot(processID: 10, parentProcessID: 1,
+                             processGroupID: 10, ttyDevice: 1, name: "zsh"),
+                    Snapshot(processID: 20, parentProcessID: 10,
+                             processGroupID: 20, ttyDevice: 1, name: "ssh"),
+                    Snapshot(processID: 21, parentProcessID: 20,
+                             processGroupID: 20, ttyDevice: 1, name: "ssh"),
+                    Snapshot(processID: 30, parentProcessID: 21,
+                             processGroupID: 30, ttyDevice: 2, name: "zsh"),
+                ]
+            )
+        )
+        #expect(selected.processID == 20)
+
+        let session = TerminalSession(
+            workingDirectoryURL: URL(fileURLWithPath: "/tmp/local-project"),
+            defaultShellPath: "/bin/zsh"
+        )
+        session.updateProcessState(.init(
+            name: selected.name, workingDirectory: "/tmp/local-project"
+        ))
+        #expect(session.runningForegroundProcessName == "ssh")
+        #expect(session.displayTitle() == "ssh")
+        #expect(session.displayTitle(
+            terminalTitle: "deploy@server: ~/remote-project"
+        ) == "deploy@server: ~/remote-project")
+        #expect(session.displayTitle(terminalTitle: "/srv/app") == "ssh")
+
+        session.updateProcessState(.init(
+            name: "zsh", workingDirectory: "/tmp/local-project"
+        ))
+        #expect(session.displayTitle(
+            terminalTitle: "deploy@server: ~/remote-project"
+        ) == "local-project")
+    }
+
+    @Test @MainActor
+    func directlyLaunchedBashTracksItsDirectoryAndForegroundCommands() throws {
+        typealias Snapshot = TerminalProcessInspector.ProcessSnapshot
+        let processes = [
+            Snapshot(processID: 10, parentProcessID: 1,
+                     processGroupID: 10, ttyDevice: 1, name: "zsh"),
+            Snapshot(processID: 20, parentProcessID: 10,
+                     processGroupID: 20, ttyDevice: 1, name: "bash"),
+            Snapshot(processID: 30, parentProcessID: 20,
+                     processGroupID: 30, ttyDevice: 1, name: "vim"),
+        ]
+        let session = TerminalSession(
+            workingDirectoryURL: URL(fileURLWithPath: "/tmp/initial"),
+            defaultShellPath: "/bin/zsh"
+        )
+
+        // Enter bash, run a command, return to bash, then exit to zsh.
+        for (groupID, expectedName, directory, title) in [
+            (Int32(20), "bash", "/tmp/bash-project", "bash-project"),
+            (Int32(30), "vim", "/tmp/bash-project", "vim"),
+            (Int32(20), "bash", "/tmp/another-project", "another-project"),
+            (Int32(10), "zsh", "/tmp/initial", "initial"),
+        ] {
+            let selected = try #require(
+                TerminalProcessInspector.resolveForegroundProcess(
+                    processGroupID: groupID, ttyDevice: 1,
+                    processes: processes
+                )
+            )
+            #expect(selected.name == expectedName)
+            session.updateProcessState(.init(
+                name: selected.name, workingDirectory: directory
+            ))
+            #expect(session.displayTitle() == title)
+        }
+    }
+
     @Test @MainActor
     func shellTitleUsesCurrentDirectoryName() {
         let session = TerminalSession(
