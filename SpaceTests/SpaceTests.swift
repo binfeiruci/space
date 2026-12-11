@@ -23,22 +23,6 @@ private actor StubProcessInspector: TerminalProcessInspecting {
     func requestsReceived() -> Int { requestCount }
 }
 
-private final class TestDefaults: PreferencesStoring {
-    private var values: [String: Any] = [:]
-
-    func data(forKey defaultName: String) -> Data? {
-        values[defaultName] as? Data
-    }
-
-    func string(forKey defaultName: String) -> String? {
-        values[defaultName] as? String
-    }
-
-    func set(_ value: Any?, forKey defaultName: String) {
-        values[defaultName] = value
-    }
-}
-
 @MainActor
 private final class CloseCallbackDelegate: TerminalSurfaceCloseDelegate {
     var processAliveValues: [Bool] = []
@@ -199,6 +183,29 @@ struct SpaceTests {
         #expect(active.informativeText.contains("3 terminals"))
         #expect(active.informativeText.contains("top, vim"))
     }
+
+    @Test @MainActor
+    func quittingChecksProcessesInEveryWindow() async throws {
+        let firstInspector = StubProcessInspector()
+        let secondInspector = StubProcessInspector()
+        let first = AppModel(defaults: isolatedDefaults(), processInspector: firstInspector)
+        let second = AppModel(defaults: isolatedDefaults(), processInspector: secondInspector)
+        let firstSession = try #require(first.activeTerminalSession)
+        let secondSession = try #require(second.activeTerminalSession)
+        await firstInspector.setStates([
+            firstSession.id: .init(name: "ssh", workingDirectory: nil),
+        ])
+        await secondInspector.setStates([
+            secondSession.id: .init(name: "vim", workingDirectory: nil),
+        ])
+
+        let prompt = await ApplicationTerminationCheck.prompt(for: [first, second])
+        #expect(prompt.runningProgramNames == ["ssh", "vim"])
+        #expect(prompt.informativeText.contains("2 terminals"))
+        #expect(await firstInspector.requestsReceived() == 1)
+        #expect(await secondInspector.requestsReceived() == 1)
+    }
+
 
     @Test @MainActor
     func shortcutsRecognizeTabsAndAdjacentNavigation() {
@@ -634,11 +641,7 @@ struct SpaceTests {
         first.selectTab(firstTabID)
         firstSession.terminal.terminalDidChangeWorkingDirectory("/tmp")
         secondSession.terminal.terminalDidChangeWorkingDirectory("/")
-        let delegate = SpaceAppDelegate()
-        delegate.model = first
-        delegate.applicationWillTerminate(
-            Notification(name: NSApplication.willTerminateNotification)
-        )
+        first.saveWorkspace()
         #expect(first.terminalTabs.count == 2)
 
         let relaunched = AppModel(defaults: defaults)
@@ -657,17 +660,18 @@ struct SpaceTests {
     @Test @MainActor
     func workspacePersistsWhenAppResignsActive() {
         let defaults = isolatedDefaults()
-        let model = AppModel(defaults: defaults)
+        let registry = SpaceWindowRegistry(defaults: defaults)
+        let model = registry.model(for: registry.defaultWindowID())
         model.openNewTerminal()
 
         let delegate = SpaceAppDelegate()
-        delegate.model = model
+        delegate.windowRegistry = registry
         delegate.applicationDidResignActive(
             Notification(name: NSApplication.didResignActiveNotification)
         )
 
-        let relaunched = AppModel(defaults: defaults)
-        #expect(relaunched.terminalTabs.count == 2)
+        let relaunched = SpaceWindowRegistry(defaults: defaults)
+        #expect(relaunched.activeModel?.terminalTabs.count == 2)
     }
 
     @Test @MainActor

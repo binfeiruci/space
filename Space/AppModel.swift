@@ -49,6 +49,7 @@ final class AppModel {
 
     let settings: AppSettings
     var closeWindowHandler: (() -> Void)?
+    var workspaceSaveHandler: (() -> Void)?
 
     private let processInspector: any TerminalProcessInspecting
     private let workspaceStore: TerminalWorkspaceStore
@@ -58,16 +59,21 @@ final class AppModel {
 
     init(
         defaults: any PreferencesStoring = UserDefaults.standard,
-        processInspector: (any TerminalProcessInspecting)? = nil
+        processInspector: (any TerminalProcessInspecting)? = nil,
+        settings: AppSettings? = nil,
+        initialWorkspace: TerminalWorkspaceStore.Snapshot? = nil,
+        restoresSavedWorkspace: Bool = true
     ) {
         self.processInspector = processInspector ?? TerminalProcessInspector()
         workspaceStore = TerminalWorkspaceStore(defaults: defaults)
-        settings = AppSettings(defaults: defaults)
+        self.settings = settings ?? AppSettings(defaults: defaults)
         terminalSessions = []
         terminalTabs = []
         activeTabID = nil
 
-        if !restoreWorkspace() {
+        let workspace = initialWorkspace
+            ?? (restoresSavedWorkspace ? workspaceStore.load() : nil)
+        if !restoreWorkspace(workspace) {
             openNewTerminal()
         }
         workspaceIndex.indexSessions(terminalSessions)
@@ -136,7 +142,18 @@ final class AppModel {
     }
 
     func saveWorkspace() {
-        persistWorkspace()
+        if let workspaceSaveHandler {
+            workspaceSaveHandler()
+        } else {
+            workspaceStore.save(workspaceSnapshot())
+        }
+    }
+
+    func dispose() {
+        stopTerminalRuntimeMonitoring()
+        closeWindowHandler = nil
+        workspaceSaveHandler = nil
+        for id in terminalSessions.map(\.id) { closeTerminal(id) }
     }
 
     func refreshTerminalProcessStates() async {
@@ -163,11 +180,6 @@ final class AppModel {
             workingDirectoryURL: FileManager.default.homeDirectoryForCurrentUser
         )
         activeTabID = session.id
-    }
-
-    func ensureTerminalTab() {
-        guard terminalTabs.isEmpty else { return }
-        openNewTerminal()
     }
 
     func moveTabSidebarItems(from source: IndexSet, to destination: Int) {
@@ -300,6 +312,22 @@ final class AppModel {
         requestCloseTerminal(activeTerminalID)
     }
 
+    func requestCloseWindow() {
+        let names = terminalSessions.compactMap(\.runningForegroundProcessName)
+        guard !names.isEmpty else {
+            closeWindowHandler?()
+            return
+        }
+        alertRequest = AlertRequest(
+            title: "Close Window with Running Processes?",
+            message: "Still running: "
+                + Array(Set(names)).sorted().joined(separator: ", ")
+                + ". Closing this window will terminate these processes.",
+            confirmationTitle: "Close Window",
+            action: .closeWindow
+        )
+    }
+
     func requestCloseTerminal(_ id: UUID) {
         guard let session = terminalSession(id: id) else { return }
         guard let runningProcessName = session.runningForegroundProcessName else {
@@ -412,6 +440,7 @@ final class AppModel {
         switch alert.action {
         case let .closeTerminal(id): closeTerminal(id)
         case let .closeTab(id): closeTab(id)
+        case .closeWindow: closeWindowHandler?()
         }
     }
 
@@ -529,8 +558,10 @@ final class AppModel {
         activeTitleTerminalIDs.remove(terminalID)
     }
 
-    private func restoreWorkspace() -> Bool {
-        guard let workspace = workspaceStore.load(),
+    private func restoreWorkspace(
+        _ workspace: TerminalWorkspaceStore.Snapshot?
+    ) -> Bool {
+        guard let workspace,
               workspace.items.contains(where: { $0.kind == .tab })
         else { return false }
 
@@ -540,38 +571,80 @@ final class AppModel {
             case .divider:
                 tabSidebarItems.append(.divider(UUID()))
             case .tab:
-                let session = appendTerminalTab(
+                let tabID = restoreTab(from: item) ?? appendTerminalTab(
                     workingDirectoryURL: restoredWorkingDirectoryURL(
                         path: item.workingDirectoryPath
                     )
-                )
-                if item.isActive { restoredActiveTabID = session.id }
+                ).id
+                if item.isActive { restoredActiveTabID = tabID }
             }
         }
         activeTabID = restoredActiveTabID ?? terminalTabs[0].id
+        isSidebarVisible = workspace.isSidebarVisible ?? true
         return true
     }
 
-    private func persistWorkspace() {
+    private func restoreTab(
+        from item: TerminalWorkspaceStore.Snapshot.SidebarItem
+    ) -> UUID? {
+        guard let root = item.root, let sessions = item.sessions else { return nil }
+        let paneIDs = root.terminalIDs
+        let uniqueIDs = Set(paneIDs)
+        guard let tabID = paneIDs.first,
+              uniqueIDs.count == paneIDs.count,
+              sessions.count == paneIDs.count,
+              Set(sessions.map(\.id)) == uniqueIDs,
+              uniqueIDs.isDisjoint(with: terminalSessions.map(\.id))
+        else { return nil }
+
+        for saved in sessions {
+            let session = TerminalSession(
+                id: saved.id,
+                workingDirectoryURL: restoredWorkingDirectoryURL(
+                    path: saved.workingDirectoryPath
+                ),
+                surfaceContext: sessions.count > 1 ? .split : .window
+            )
+            bindCloseHandler(to: session)
+            terminalSessions.append(session)
+        }
+        let focus = item.focusedTerminalID.flatMap {
+            uniqueIDs.contains($0) ? $0 : nil
+        } ?? tabID
+        terminalTabs.append(TerminalTabState(
+            id: tabID, root: root, focusedTerminalID: focus
+        ))
+        tabSidebarItems.append(.tab(tabID))
+        return tabID
+    }
+
+    func workspaceSnapshot() -> TerminalWorkspaceStore.Snapshot {
         let items = tabSidebarItems.compactMap { item
             -> TerminalWorkspaceStore.Snapshot.SidebarItem? in
             switch item {
             case .divider:
                 return .divider
             case let .tab(id):
-                guard let tab = terminalTab(id: id),
-                      let session = terminalSession(
-                        id: tab.focusedTerminalID
-                      )
-                else { return nil }
-                return .tab(
-                    workingDirectoryPath: session.currentWorkingDirectoryURL
-                        .path,
-                    isActive: id == activeTabID
-                )
+                return terminalTab(id: id).flatMap(snapshot(for:))
             }
         }
-        workspaceStore.save(.init(items: items))
+        return .init(items: items, isSidebarVisible: isSidebarVisible)
+    }
+
+    private func snapshot(
+        for tab: TerminalTabState
+    ) -> TerminalWorkspaceStore.Snapshot.SidebarItem? {
+        guard let focusedSession = terminalSession(id: tab.focusedTerminalID)
+        else { return nil }
+        return .tab(
+            workingDirectoryPath: focusedSession.currentWorkingDirectoryURL.path,
+            isActive: tab.id == activeTabID,
+            root: tab.root,
+            focusedTerminalID: tab.focusedTerminalID,
+            sessions: tab.terminalIDs.compactMap(terminalSession(id:)).map {
+                .init(id: $0.id, workingDirectoryPath: $0.currentWorkingDirectoryURL.path)
+            }
+        )
     }
 
     private func restoredWorkingDirectoryURL(path: String?) -> URL {

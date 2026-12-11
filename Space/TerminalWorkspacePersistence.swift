@@ -3,6 +3,11 @@ import Foundation
 struct TerminalWorkspaceStore {
     struct Snapshot: Codable {
         struct SidebarItem: Codable {
+            struct Session: Codable {
+                let id: UUID
+                let workingDirectoryPath: String
+            }
+
             enum Kind: String, Codable {
                 case tab
                 case divider
@@ -11,6 +16,9 @@ struct TerminalWorkspaceStore {
             let kind: Kind
             let workingDirectoryPath: String?
             let isActive: Bool
+            var root: TerminalSplitNode? = nil
+            var focusedTerminalID: UUID? = nil
+            var sessions: [Session]? = nil
 
             static let divider = Self(
                 kind: .divider,
@@ -20,17 +28,24 @@ struct TerminalWorkspaceStore {
 
             static func tab(
                 workingDirectoryPath: String,
-                isActive: Bool
+                isActive: Bool,
+                root: TerminalSplitNode? = nil,
+                focusedTerminalID: UUID? = nil,
+                sessions: [Session]? = nil
             ) -> Self {
                 Self(
                     kind: .tab,
                     workingDirectoryPath: workingDirectoryPath,
-                    isActive: isActive
+                    isActive: isActive,
+                    root: root,
+                    focusedTerminalID: focusedTerminalID,
+                    sessions: sessions
                 )
             }
         }
 
         let items: [SidebarItem]
+        var isSidebarVisible: Bool? = nil
     }
 
     private let defaults: any PreferencesStoring

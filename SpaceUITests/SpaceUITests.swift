@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import Darwin
 import XCTest
 
 final class SpaceUITests: XCTestCase {
@@ -256,10 +257,158 @@ final class SpaceUITests: XCTestCase {
     }
 
     @MainActor
-    func testTerminateRunningApplication() throws {
-        let app = XCUIApplication()
-        if app.state != .notRunning { app.terminate() }
-        XCTAssertEqual(app.state, .notRunning)
+    func testNewWindowsHaveIndependentTabsSplitsAndShortcuts() throws {
+        let app = launchIsolatedApp()
+        let initial = app.windows.firstMatch
+        XCTAssertTrue(initial.waitForExistence(timeout: 3))
+        let firstID = initial.identifier
+        XCTAssertFalse(firstID.isEmpty)
+        let first = app.windows[firstID]
+
+        app.typeKey("n", modifierFlags: .command)
+        waitForWindowCount(2, in: app)
+        let second = app.windows.matching(NSPredicate(
+            format: "identifier != %@", firstID
+        )).firstMatch
+        XCTAssertTrue(second.exists)
+        app.typeKey("t", modifierFlags: .command)
+        app.typeKey("d", modifierFlags: .command)
+        XCTAssertEqual(terminalTabRows(in: first).count, 1)
+        XCTAssertEqual(terminalTabRows(in: second).count, 2)
+        XCTAssertEqual(first.descendants(matching: .any).matching(
+            identifier: "terminal-split-pane"
+        ).count, 1)
+        XCTAssertEqual(second.descendants(matching: .any).matching(
+            identifier: "terminal-split-pane"
+        ).count, 2)
+
+        first.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.02)).click()
+        app.typeKey("t", modifierFlags: .command)
+        XCTAssertEqual(terminalTabRows(in: first).count, 2)
+        XCTAssertEqual(terminalTabRows(in: second).count, 2)
+        app.menuBars.menuBarItems["File"].click()
+        app.menuItems["Close Window"].click()
+        waitForWindowCount(1, in: app)
+        XCTAssertTrue(second.exists)
+        XCTAssertEqual(terminalTabRows(in: second).count, 2)
+    }
+
+    @MainActor
+    func testMultipleWindowsRestoreSplitsAndDirectories() throws {
+        let app = launchIsolatedApp()
+        let first = app.windows.firstMatch
+        XCTAssertTrue(first.waitForExistence(timeout: 3))
+        let firstID = first.identifier
+        app.typeText("cd /tmp\n")
+        XCTAssertTrue(waitForLabel("tmp", on: terminalTabRows(in: first).firstMatch))
+        app.typeKey("d", modifierFlags: .command)
+        app.typeText("cd /\n")
+        XCTAssertTrue(waitForLabel("/", on: terminalTabRows(in: first).firstMatch))
+        app.typeKey("n", modifierFlags: .command)
+        waitForWindowCount(2, in: app)
+        app.typeKey("t", modifierFlags: .command)
+        app.typeKey("q", modifierFlags: .command)
+        expectation(for: NSPredicate { _, _ in app.state == .notRunning }, evaluatedWith: nil)
+        waitForExpectations(timeout: 5)
+
+        app.launch()
+        waitForWindowCount(2, in: app)
+        let restored = app.windows[firstID]
+        XCTAssertTrue(restored.exists)
+        XCTAssertEqual(terminalTabRows(in: restored).count, 1)
+        XCTAssertTrue(waitForLabel("/", on: terminalTabRows(in: restored).firstMatch))
+        XCTAssertEqual(restored.descendants(matching: .any).matching(
+            identifier: "terminal-split-pane"
+        ).count, 2)
+        let other = app.windows.matching(NSPredicate(
+            format: "identifier != %@", firstID
+        )).firstMatch
+        XCTAssertEqual(terminalTabRows(in: other).count, 2)
+    }
+
+    @MainActor
+    func testWindowCloseChecksOnlyItsOwnProcessesAndCanBeCancelled() throws {
+        let app = launchIsolatedApp()
+        let first = app.windows.firstMatch
+        XCTAssertTrue(first.waitForExistence(timeout: 3))
+        app.typeText("sleep 60\n")
+        let row = terminalTabRows(in: first).firstMatch
+        expectation(for: NSPredicate { _, _ in row.label.contains("sleep") }, evaluatedWith: nil)
+        waitForExpectations(timeout: 5)
+
+        app.typeKey("n", modifierFlags: .command)
+        waitForWindowCount(2, in: app)
+        app.windows.firstMatch.buttons["_XCUI:CloseWindow"].click()
+        waitForWindowCount(1, in: app)
+        XCTAssertFalse(app.buttons["Cancel"].exists)
+
+        app.windows.firstMatch.buttons["_XCUI:CloseWindow"].click()
+        let cancel = app.buttons["Cancel"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+        cancel.click()
+        XCTAssertEqual(app.windows.count, 1)
+        app.typeKey("c", modifierFlags: .control)
+        app.windows.firstMatch.buttons["_XCUI:CloseWindow"].click()
+        waitForWindowCount(0, in: app)
+        app.typeKey("n", modifierFlags: .command)
+        waitForWindowCount(1, in: app)
+        XCTAssertEqual(terminalTabRows(in: app).count, 1)
+    }
+
+    @MainActor
+    func testCloseWindowConfirmsProcessesAndRemovesRestorationRecord() throws {
+        let app = launchIsolatedApp()
+        let initial = app.windows.firstMatch
+        XCTAssertTrue(initial.waitForExistence(timeout: 3))
+        let remainingWindowID = initial.identifier
+        app.typeKey("n", modifierFlags: .command)
+        waitForWindowCount(2, in: app)
+        let closingWindow = app.windows.matching(NSPredicate(
+            format: "identifier != %@", remainingWindowID
+        )).firstMatch
+        let closingWindowID = closingWindow.identifier
+        let pidFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpaceUITests-\(UUID()).pid")
+        defer { try? FileManager.default.removeItem(at: pidFile) }
+        app.typeText("sh -c 'echo $$ > \"\(pidFile.path)\"; exec sleep 60'\n")
+        let row = terminalTabRows(in: closingWindow).firstMatch
+        expectation(for: NSPredicate { _, _ in row.label.contains("sleep") }, evaluatedWith: nil)
+        waitForExpectations(timeout: 5)
+        let processID = try XCTUnwrap(Int32(
+            String(contentsOf: pidFile, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        ))
+        func closeWindow() {
+            app.menuBars.menuBarItems["File"].click()
+            app.menuItems["Close Window"].click()
+        }
+
+        closeWindow()
+        let cancel = app.buttons["Cancel"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+        cancel.click()
+        XCTAssertEqual(app.windows.count, 2)
+        XCTAssertEqual(kill(processID, 0), 0)
+
+        closeWindow()
+        let confirm = app.buttons["Close Window"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        confirm.click()
+        waitForWindowCount(1, in: app)
+        expectation(
+            for: NSPredicate { _, _ in kill(processID, 0) == -1 && errno == ESRCH },
+            evaluatedWith: nil
+        )
+        waitForExpectations(timeout: 5)
+        XCTAssertTrue(app.windows[remainingWindowID].exists)
+        XCTAssertFalse(app.windows[closingWindowID].exists)
+
+        app.typeKey("q", modifierFlags: .command)
+        XCTAssertTrue(app.wait(for: .notRunning, timeout: 5))
+        app.launch()
+        waitForWindowCount(1, in: app)
+        XCTAssertTrue(app.windows[remainingWindowID].exists)
+        XCTAssertFalse(app.windows[closingWindowID].exists)
     }
 
     @MainActor
@@ -277,13 +426,22 @@ final class SpaceUITests: XCTestCase {
     }
 
     @MainActor
-    private func terminalTabRows(in app: XCUIApplication) -> XCUIElementQuery {
-        app.images.matching(
+    private func terminalTabRows(in parent: XCUIElement) -> XCUIElementQuery {
+        parent.images.matching(
             NSPredicate(
                 format: "identifier BEGINSWITH %@",
                 "terminal-tab-row:"
             )
         )
+    }
+
+    @MainActor
+    private func waitForWindowCount(_ count: Int, in app: XCUIApplication) {
+        expectation(
+            for: NSPredicate { _, _ in app.windows.count == count },
+            evaluatedWith: nil
+        )
+        waitForExpectations(timeout: 5)
     }
 
     @MainActor

@@ -6,7 +6,7 @@ import GhosttyTerminal
 
 @MainActor
 final class TerminalSession: ObservableObject, Identifiable {
-    let id = UUID()
+    let id: UUID
     let workingDirectoryURL: URL
     let terminal: TerminalViewState
     let defaultShellName: String
@@ -22,10 +22,12 @@ final class TerminalSession: ObservableObject, Identifiable {
     @Published private var processWorkingDirectory: String?
 
     init(
+        id: UUID = UUID(),
         workingDirectoryURL: URL,
         defaultShellPath: String? = nil,
         surfaceContext: TerminalSurfaceContext = .window
     ) {
+        self.id = id
         self.workingDirectoryURL = workingDirectoryURL.standardizedFileURL
         let shellPath = defaultShellPath ?? Self.loginShellPath
         defaultShellName = Self.processName(

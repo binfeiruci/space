@@ -5,6 +5,7 @@ struct AlertRequest: Identifiable {
     enum Action {
         case closeTerminal(UUID)
         case closeTab(UUID)
+        case closeWindow
     }
 
     let id = UUID()
@@ -26,7 +27,7 @@ enum TerminalSearchAction {
     static let end = "end_search"
 }
 
-enum TerminalSplitAxis: Equatable {
+enum TerminalSplitAxis: String, Codable {
     case horizontal
     case vertical
 }
@@ -51,7 +52,7 @@ enum TerminalSplitDirection: Equatable {
     }
 }
 
-indirect enum TerminalSplitNode: Equatable {
+indirect enum TerminalSplitNode: Equatable, Codable {
     case pane(UUID)
     case split(
         id: UUID,

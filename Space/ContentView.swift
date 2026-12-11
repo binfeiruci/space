@@ -30,7 +30,6 @@ struct ContentView: View {
         }
         .modifier(FullScreenToolbarModifier())
         .background(Color(nsColor: .windowBackgroundColor))
-        .background(WindowConfigurator(model: model))
         .alert(item: alertRequest) { state in
             appAlert(state)
         }
@@ -253,30 +252,6 @@ private struct SidebarTerminalTabRow: View {
             Divider()
 
             Button("Close Tab") { model.requestCloseTab(tab.id) }
-        }
-    }
-}
-
-private struct WindowConfigurator: NSViewRepresentable {
-    let model: AppModel
-
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView(frame: .zero)
-        configureWindow(for: view)
-        return view
-    }
-
-    func updateNSView(_ view: NSView, context: Context) {
-        configureWindow(for: view)
-    }
-
-    private func configureWindow(for view: NSView) {
-        DispatchQueue.main.async { [weak view] in
-            guard let window = view?.window else { return }
-            window.tabbingMode = .disallowed
-            model.closeWindowHandler = { [weak window] in
-                DispatchQueue.main.async { window?.performClose(nil) }
-            }
         }
     }
 }
